@@ -1,9 +1,11 @@
+import hashlib
 import json
 import os
 import re
 from typing import Any, Dict, Optional
 
 import google.generativeai as genai
+import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -42,12 +44,11 @@ def _strip_code_fences(text: str) -> str:
     return cleaned
 
 
-def tag_item(image_bytes: bytes, mime_type: str) -> Optional[Dict[str, Any]]:
-    """Extract structured item tags from an image using Gemini.
-
-    Returns a dict with keys: category, color, brand, unique_marks, contents,
-    public_description; or None if the response cannot be parsed.
-    """
+@st.cache_data(show_spinner=False)
+def _tag_item_cached(
+    image_hash: str, image_bytes: bytes, mime_type: str
+) -> Optional[Dict[str, Any]]:
+    """Cached Gemini call keyed on image SHA-256 hash."""
     model = _get_model()
     if model is None:
         return None
@@ -70,6 +71,12 @@ def tag_item(image_bytes: bytes, mime_type: str) -> Optional[Dict[str, Any]]:
         return parsed
     except Exception:
         return None
+
+
+def tag_item(image_bytes: bytes, mime_type: str) -> Optional[Dict[str, Any]]:
+    """Extract structured item tags from an image using Gemini (cached by SHA-256)."""
+    image_hash = hashlib.sha256(image_bytes).hexdigest()
+    return _tag_item_cached(image_hash, image_bytes, mime_type)
 
 
 def _fallback_questions(secret_details: str) -> list:

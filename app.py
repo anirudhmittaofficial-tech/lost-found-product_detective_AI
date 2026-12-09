@@ -9,6 +9,7 @@ import db
 import matching
 import notifications
 import orchestrator
+import security
 import verification
 import visibility
 
@@ -56,36 +57,28 @@ elif current_user.strip():
     st.sidebar.caption("Enter your access token above to view notifications.")
 
 
-def _validate_photo(uploaded_file: Any) -> Tuple[bool, Optional[bytes], str]:
-    """Validate uploaded photo type (JPG/PNG) and size (max 5 MB)."""
-    if uploaded_file is None:
-        return True, None, ""
-
-    mime_type = uploaded_file.type or ""
-    if mime_type not in ALLOWED_MIME_TYPES:
-        st.error("Invalid file type. Please upload a JPG or PNG image.")
-        return False, None, ""
-
-    image_bytes = uploaded_file.getvalue()
-    if len(image_bytes) > MAX_IMAGE_BYTES:
-        st.error("Image is too large. Maximum allowed size is 5 MB.")
-        return False, None, ""
-
-    return True, image_bytes, mime_type
-
-
-def _process_photo(uploaded_file: Any, caption: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
-    """Validate, display, and tag an uploaded photo if present."""
-    valid, image_bytes, mime_type = _validate_photo(uploaded_file)
-    if not valid:
+def _process_photo(
+    uploaded_file: Any, caption: str, public_desc: str = ""
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Validate, tag, and display an uploaded photo if present and non-sensitive."""
+    ok, err_msg, image_bytes, mime_type, safe_name = security.validate_upload(
+        uploaded_file
+    )
+    if not ok:
+        db.log_audit("blocked_upload", safe_name, err_msg)
+        st.error(err_msg)
         return False, None
 
     if image_bytes is None:
         return True, None
 
-    st.image(image_bytes, caption=caption, use_container_width=True)
     with st.spinner("Analyzing photo with Detective AI..."):
         tags = agents.tag_item(image_bytes, mime_type)
+
+    if security.is_sensitive(tags or {}, public_desc):
+        st.info("Sensitive item: please contact the security desk")
+    else:
+        st.image(image_bytes, caption=caption, use_container_width=True)
 
     if tags is None:
         st.warning("Could not read the photo. Try a clearer image.")
@@ -121,23 +114,42 @@ def render_report_lost() -> None:
     if not submitted:
         return
 
-    if not owner.strip() or not description.strip() or not location.strip():
+    if security.has_html_tags(owner) or security.has_html_tags(location):
+        db.log_audit("rejected_input", "lost", "HTML tags detected in name or location.")
+        st.error("Name and location cannot contain HTML tags (< or >).")
+        return
+
+    owner_clean = security.clean_text(owner, 100)
+    desc_clean = security.clean_text(description, 1000)
+    loc_clean = security.clean_text(location, 200)
+    lost_at_clean = security.clean_text(lost_at, 100)
+
+    if not owner_clean or not desc_clean or not loc_clean:
         st.error("Please fill in all required fields: Your Name, Item Description, and Last Seen Location.")
         return
 
-    ok, tags = _process_photo(photo, caption=f"Lost item reported by {owner.strip()}")
+    ok, tags = _process_photo(
+        photo, caption=f"Lost item reported by {owner_clean}", public_desc=desc_clean
+    )
     if not ok:
         return
 
     token, token_hash = visibility.generate_owner_token()
     report_id = db.save_lost(
-        owner=owner.strip(),
-        public_desc=description.strip(),
+        owner=owner_clean,
+        public_desc=desc_clean,
         attributes=tags or {},
-        location=location.strip(),
-        lost_at=lost_at.strip(),
+        location=loc_clean,
+        lost_at=lost_at_clean,
         owner_hash=token_hash,
     )
+    if security.is_sensitive(tags or {}, desc_clean):
+        try:
+            notifications.set_status("lost", report_id, "SECURITY_DESK")
+            db.log_audit("sensitive_item", f"lost:{report_id}", "Routed to SECURITY_DESK.")
+        except ValueError as exc:
+            db.log_audit("sensitive_item", f"lost:{report_id}", f"Kept status: {exc}")
+        st.warning("Sensitive item: please contact the security desk")
     res = orchestrator.handle_event("lost_saved", {"item_id": report_id})
     matches = res.get("matches", [])
     st.success(f"Lost item report saved! Your Report ID is **#{report_id}**.")
@@ -182,28 +194,49 @@ def render_report_found() -> None:
     if not submitted:
         return
 
-    if not finder.strip() or not secret_details.strip():
+    if security.has_html_tags(finder) or security.has_html_tags(location):
+        db.log_audit("rejected_input", "found", "HTML tags detected in finder name or location.")
+        st.error("Finder name and location cannot contain HTML tags (< or >).")
+        return
+
+    finder_clean = security.clean_text(finder, 100)
+    public_desc_clean = security.clean_text(public_desc, 1000)
+    secret_clean = security.clean_text(secret_details, 1000)
+    loc_clean = security.clean_text(location, 200)
+    found_at_clean = security.clean_text(found_at, 100)
+    where_now_clean = security.clean_text(where_now, 200)
+
+    if not finder_clean or not secret_clean:
         st.error("Please fill in all required fields: Finder Name and Secret Details.")
         return
 
-    ok, tags = _process_photo(photo, caption=f"Found item reported by {finder.strip()}")
+    ok, tags = _process_photo(
+        photo, caption=f"Found item reported by {finder_clean}", public_desc=public_desc_clean
+    )
     if not ok:
         return
 
     attributes: Dict[str, Any] = dict(tags) if tags else {}
-    if where_now.strip():
-        attributes["where_it_is_now"] = where_now.strip()
+    if where_now_clean:
+        attributes["where_it_is_now"] = where_now_clean
 
     token, token_hash = visibility.generate_owner_token()
     report_id = db.save_found(
-        finder=finder.strip(),
-        public_desc=public_desc.strip(),
-        secret_details=secret_details.strip(),
+        finder=finder_clean,
+        public_desc=public_desc_clean,
+        secret_details=secret_clean,
         attributes=attributes,
-        location=location.strip(),
-        found_at=found_at.strip(),
+        location=loc_clean,
+        found_at=found_at_clean,
         owner_hash=token_hash,
     )
+    if security.is_sensitive(attributes, public_desc_clean):
+        try:
+            notifications.set_status("found", report_id, "SECURITY_DESK")
+            db.log_audit("sensitive_item", f"found:{report_id}", "Routed to SECURITY_DESK.")
+        except ValueError as exc:
+            db.log_audit("sensitive_item", f"found:{report_id}", f"Kept status: {exc}")
+        st.warning("Sensitive item: please contact the security desk")
     res = orchestrator.handle_event("found_saved", {"item_id": report_id})
     matches = res.get("matches", [])
     st.success(f"Found item report saved! Your Report ID is **#{report_id}**.")
