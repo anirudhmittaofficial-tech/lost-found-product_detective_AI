@@ -1,114 +1,218 @@
-from typing import Any, Dict, List
+import json
+import re
+from datetime import datetime
+from typing import Any, Dict, List, Tuple
 
-import agents
 import db
+import notifications
+
+STOPWORDS = {
+    "the",
+    "a",
+    "an",
+    "with",
+    "of",
+    "in",
+    "on",
+    "at",
+    "to",
+    "for",
+    "and",
+    "or",
+    "is",
+    "it",
+}
 
 
-def compute_heuristic_score(
-    lost_item: Dict[str, Any], found_item: Dict[str, Any]
+def _parse_attributes(raw: Any) -> Dict[str, Any]:
+    """Parse attributes from a JSON string or dict."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _tokenize(text: str, remove_stopwords: bool = False) -> set:
+    """Lowercase and extract alphanumeric word tokens."""
+    tokens = set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+    if remove_stopwords:
+        tokens -= STOPWORDS
+    return tokens
+
+
+def _attribute_score(
+    lost_attrs: Dict[str, Any], found_attrs: Dict[str, Any], reasons: List[str]
 ) -> float:
-    """Compute a 0-100 heuristic similarity score between a lost and found item."""
-    score = 0.0
+    """Compare category, color, and brand (50% weight). Ignore missing/null fields."""
+    fields = ("category", "color", "brand")
+    scores: List[float] = []
 
-    lost_cat = (lost_item.get("category") or "").strip().lower()
-    found_cat = (found_item.get("category") or "").strip().lower()
-    if lost_cat and found_cat and lost_cat == found_cat:
-        score += 25.0
+    for field in fields:
+        lv = lost_attrs.get(field)
+        fv = found_attrs.get(field)
+        if lv is None or fv is None:
+            continue
+        lv_str = str(lv).strip().lower()
+        fv_str = str(fv).strip().lower()
+        if not lv_str or not fv_str:
+            continue
 
-    lost_color = (lost_item.get("color") or "").strip().lower()
-    found_color = (found_item.get("color") or "").strip().lower()
-    if lost_color and found_color and (
-        lost_color in found_color or found_color in lost_color
-    ):
-        score += 15.0
+        if lv_str == fv_str:
+            scores.append(100.0)
+            reasons.append(f"same {field} ({lv_str})")
+        else:
+            scores.append(0.0)
+            reasons.append(f"different {field} ({lv_str} vs {fv_str})")
 
-    lost_brand = (lost_item.get("brand") or "").strip().lower()
-    found_brand = (found_item.get("brand") or "").strip().lower()
-    if lost_brand and found_brand and (
-        lost_brand in found_brand or found_brand in lost_brand
-    ):
-        score += 15.0
-
-    lost_tags = {t.lower() for t in (lost_item.get("tags") or [])}
-    found_tags = {t.lower() for t in (found_item.get("tags") or [])}
-    if lost_tags and found_tags:
-        union = lost_tags | found_tags
-        if union:
-            jaccard = len(lost_tags & found_tags) / len(union)
-            score += jaccard * 25.0
-
-    lost_loc = (lost_item.get("location") or "").strip().lower()
-    found_loc = (found_item.get("location") or "").strip().lower()
-    if lost_loc and found_loc and (lost_loc in found_loc or found_loc in lost_loc):
-        score += 20.0
-
-    return round(min(100.0, score), 1)
+    if not scores:
+        return 100.0
+    return sum(scores) / len(scores)
 
 
-def evaluate_pair(
-    lost_item: Dict[str, Any],
-    found_item: Dict[str, Any],
-    use_ai: bool = True,
-) -> Dict[str, Any]:
-    """Evaluate a lost/found pair using heuristic + optional Gemini semantic scoring."""
-    heuristic = compute_heuristic_score(lost_item, found_item)
-
-    if not use_ai:
-        return {
-            "score": heuristic,
-            "reason": f"Heuristic attribute & location match ({heuristic:.0f}%).",
-        }
-
-    ai_result = agents.score_match_with_ai(lost_item, found_item)
-    blended = round(0.3 * heuristic + 0.7 * ai_result["score"], 1)
-    return {
-        "score": blended,
-        "reason": ai_result["reason"],
-    }
+def _description_score(lost_desc: str, found_desc: str, reasons: List[str]) -> float:
+    """Jaccard word overlap on public_desc ignoring stopwords (15% weight)."""
+    lt = _tokenize(lost_desc, remove_stopwords=True)
+    ft = _tokenize(found_desc, remove_stopwords=True)
+    if not lt or not ft:
+        return 0.0
+    union = lt | ft
+    if not union:
+        return 0.0
+    jaccard = len(lt & ft) / len(union)
+    score = jaccard * 100.0
+    if score >= 30:
+        reasons.append("similar description")
+    return score
 
 
-def find_matches_for_item(
-    item_id: int,
-    min_score: float = 40.0,
-    use_ai: bool = True,
-) -> List[Dict[str, Any]]:
-    """Find and persist candidate matches for a given item ID."""
-    target = db.get_item_by_id(item_id)
+def _location_score(lost_loc: str, found_loc: str, reasons: List[str]) -> float:
+    """Case-insensitive token overlap on location strings (20% weight)."""
+    lt = _tokenize(lost_loc, remove_stopwords=False)
+    ft = _tokenize(found_loc, remove_stopwords=False)
+    if not lt or not ft:
+        return 0.0
+    if lt == ft:
+        reasons.append("same location")
+        return 100.0
+    overlap = len(lt & ft)
+    if overlap == 0:
+        return 0.0
+    score = (overlap / len(lt | ft)) * 100.0
+    reasons.append("nearby location")
+    return score
+
+
+def _time_score(lost_at: str, found_at: str, reasons: List[str]) -> float:
+    """Time order and proximity score (15% weight)."""
+    try:
+        t_lost = datetime.fromisoformat((lost_at or "").strip())
+        t_found = datetime.fromisoformat((found_at or "").strip())
+    except ValueError:
+        reasons.append("time unknown")
+        return 50.0
+
+    diff_hours = (t_found - t_lost).total_seconds() / 3600.0
+    if diff_hours < 0:
+        reasons.append("found before reported loss")
+        return 0.0
+    if diff_hours <= 1.0:
+        reasons.append("found within 1 hour")
+        return 100.0
+    if diff_hours >= 72.0:
+        return 0.0
+
+    score = max(0.0, 100.0 * (1.0 - (diff_hours - 1.0) / 71.0))
+    if score >= 50:
+        reasons.append("found soon after loss")
+    return score
+
+
+def score_pair(lost: Dict[str, Any], found: Dict[str, Any]) -> Tuple[int, List[str]]:
+    """Score a (lost, found) pair from 0 to 100 and return (score, reasons)."""
+    reasons: List[str] = []
+
+    lost_attrs = _parse_attributes(lost.get("attributes"))
+    found_attrs = _parse_attributes(found.get("attributes"))
+
+    attr_s = _attribute_score(lost_attrs, found_attrs, reasons)
+    desc_s = _description_score(
+        lost.get("public_desc", ""), found.get("public_desc", ""), reasons
+    )
+    loc_s = _location_score(
+        lost.get("location", ""), found.get("location", ""), reasons
+    )
+    time_s = _time_score(
+        lost.get("lost_at", ""), found.get("found_at", ""), reasons
+    )
+
+    weighted = 0.50 * attr_s + 0.15 * desc_s + 0.20 * loc_s + 0.15 * time_s
+    final_score = max(0, min(100, round(weighted)))
+    return final_score, reasons
+
+
+def match_label(score: float) -> str:
+    """Return 'strong match' for >= 80, 'possible match' for 50-79."""
+    return "strong match" if score >= 80 else "possible match"
+
+
+def find_candidates(item_kind: str, item_id: int) -> List[Dict[str, Any]]:
+    """Score an item against all open opposite-type items, keeping top 5 with score >= 50."""
+    target = db.get_item(item_kind, item_id)
     if not target:
         return []
 
-    opposite_type = "found" if target["item_type"] == "lost" else "lost"
-    candidates = db.get_items(item_type=opposite_type, status="open")
+    opposite_items = (
+        db.get_open_found() if item_kind == "lost" else db.get_open_lost()
+    )
 
-    results: List[Dict[str, Any]] = []
-    for candidate in candidates:
-        lost_item = target if target["item_type"] == "lost" else candidate
-        found_item = candidate if target["item_type"] == "lost" else target
+    candidates: List[Dict[str, Any]] = []
+    for other in opposite_items:
+        lost_item = target if item_kind == "lost" else other
+        found_item = other if item_kind == "lost" else target
 
-        evaluation = evaluate_pair(lost_item, found_item, use_ai=use_ai)
-        if evaluation["score"] >= min_score:
-            questions = (
-                agents.generate_verification_questions(lost_item, found_item)
-                if use_ai
-                else []
-            )
-            match_id = db.upsert_match(
-                lost_item_id=lost_item["id"],
-                found_item_id=found_item["id"],
-                score=evaluation["score"],
-                reason=evaluation["reason"],
-                verification_questions=questions,
-            )
-            results.append(
+        score, reasons = score_pair(lost_item, found_item)
+        if score >= 50:
+            candidates.append(
                 {
-                    "match_id": match_id,
-                    "lost_item_id": lost_item["id"],
-                    "found_item_id": found_item["id"],
-                    "score": evaluation["score"],
-                    "reason": evaluation["reason"],
-                    "verification_questions": questions,
+                    "lost_id": lost_item["id"],
+                    "found_id": found_item["id"],
+                    "score": score,
+                    "label": match_label(score),
+                    "reasons": reasons,
                 }
             )
 
-    results.sort(key=lambda x: x["score"], reverse=True)
-    return results
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+    return candidates[:5]
+
+
+def run_matching_for(item_kind: str, item_id: int) -> List[Dict[str, Any]]:
+    """Find candidates, persist them with save_match, and mark items MATCHED if score >= 80."""
+    candidates = find_candidates(item_kind, item_id)
+    has_strong = False
+
+    for c in candidates:
+        db.save_match(c["lost_id"], c["found_id"], c["score"], c["reasons"])
+        if c["score"] >= 80:
+            has_strong = True
+            notifications.set_status("lost", c["lost_id"], "MATCHED")
+            notifications.set_status("found", c["found_id"], "MATCHED")
+            lost_item = db.get_item("lost", c["lost_id"])
+            found_item = db.get_item("found", c["found_id"])
+            if lost_item and found_item:
+                notifications.notify_match(
+                    lost_item["owner"],
+                    found_item["finder"],
+                    lost_item["public_desc"],
+                    c["score"],
+                )
+
+    if has_strong:
+        notifications.set_status(item_kind, item_id, "MATCHED")
+
+    return candidates
